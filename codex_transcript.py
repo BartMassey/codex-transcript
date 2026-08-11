@@ -36,7 +36,8 @@ def parse_time(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -73,6 +74,11 @@ def resolve_session(spec: str, sessions_dir: Path) -> Path:
         listing = "\n  ".join(str(p) for p in sorted(matches))
         raise ValueError(f"session specifier {spec!r} is ambiguous:\n  {listing}")
     return matches[0]
+
+
+def one_line(value: str) -> str:
+    """Collapse arbitrary message text into one grep-friendly field."""
+    return " ".join(value.split())
 
 
 def content_text(content: Any) -> str:
@@ -113,7 +119,25 @@ def collect_entries(records: Iterable[dict[str, Any]]) -> list[Entry]:
     if completed:
         return completed
 
-    # Compatibility fallback for session files predating semantic item events.
+    # Compatibility path for sessions predating semantic item_completed events.
+    legacy: list[Entry] = []
+    for record in records:
+        if record.get("type") != "event_msg":
+            continue
+        payload = record.get("payload") or {}
+        event_type = payload.get("type")
+        if event_type not in {"user_message", "agent_message"}:
+            continue
+        message = payload.get("message")
+        if not isinstance(message, str) or not message:
+            continue
+        kind = "UserMessage" if event_type == "user_message" else "AgentMessage"
+        item = {"content": [{"type": "text", "text": message}]}
+        legacy.append(Entry(parse_time(record.get("timestamp")), kind, item))
+    if legacy:
+        return legacy
+
+    # Last-resort compatibility for response-only session files.
     fallback: list[Entry] = []
     for record in records:
         if record.get("type") != "response_item":
@@ -238,6 +262,37 @@ def render(records: list[dict[str, Any]], source: Path, tz: ZoneInfo, include_to
     return "\n".join(lines)
 
 
+def session_index_line(path: Path, tz: ZoneInfo) -> tuple[datetime, str]:
+    """Return a sortable timestamp and a tab-separated summary of one session."""
+    records = read_records(path)
+    meta = next((r.get("payload", {}) for r in records if r.get("type") == "session_meta"), {})
+    session_id = str(meta.get("session_id") or meta.get("id") or path.stem)
+    started = parse_time(meta.get("timestamp")) or (parse_time(records[0].get("timestamp")) if records else None)
+    prompt = ""
+    for entry in collect_entries(records):
+        if entry.kind == "UserMessage":
+            prompt = content_text(entry.item.get("content"))
+            if prompt:
+                break
+    fields = [
+        format_stamp(started, tz),
+        session_id,
+        one_line(str(meta.get("cwd", ""))),
+        one_line(prompt),
+    ]
+    # Missing dates sort last, while the rendered value remains explicit.
+    sort_time = started or datetime.min.replace(tzinfo=timezone.utc)
+    return sort_time, "\t".join(fields)
+
+
+def render_index(sessions_dir: Path, tz: ZoneInfo) -> str:
+    if not sessions_dir.is_dir():
+        raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
+    summaries = [session_index_line(path, tz) for path in sessions_dir.rglob("*.jsonl")]
+    summaries.sort(key=lambda row: row[0], reverse=True)
+    return "".join(line + "\n" for _, line in summaries)
+
+
 def timezone_arg(value: str) -> ZoneInfo:
     if value.lower() == "local":
         local = datetime.now().astimezone().tzinfo
@@ -257,8 +312,10 @@ def timezone_arg(value: str) -> ZoneInfo:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("session", help="session JSONL path, UUID, or unique filename fragment")
+    parser.add_argument("session", nargs="?", help="session JSONL path, UUID, or unique filename fragment")
     parser.add_argument("-o", "--output", type=Path, help="write Markdown here (default: stdout)")
+    parser.add_argument("-l", "--list", "--index", action="store_true", dest="list_sessions",
+                        help="list sessions as date, UUID, directory, and first prompt (tab-separated)")
     parser.add_argument("--sessions-dir", type=Path, default=default_sessions_dir(),
                         help="session search root (default: $CODEX_HOME/sessions or ~/.codex/sessions)")
     parser.add_argument("--timezone", type=timezone_arg, default=timezone_arg("local"), metavar="ZONE",
@@ -266,12 +323,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-tools", action="store_true", help="omit commands, patches, and tool activity")
     args = parser.parse_args(argv)
     try:
-        source = resolve_session(args.session, args.sessions_dir.expanduser())
-        markdown = render(read_records(source), source, args.timezone, not args.no_tools)
-        if args.output:
-            args.output.write_text(markdown, encoding="utf-8")
+        sessions_dir = args.sessions_dir.expanduser()
+        if args.list_sessions:
+            if args.session:
+                parser.error("session cannot be used with --list")
+            output = render_index(sessions_dir, args.timezone)
         else:
-            sys.stdout.write(markdown)
+            if not args.session:
+                parser.error("session is required unless --list is used")
+            source = resolve_session(args.session, sessions_dir)
+            output = render(read_records(source), source, args.timezone, not args.no_tools)
+        if args.output:
+            args.output.write_text(output, encoding="utf-8")
+        else:
+            sys.stdout.write(output)
         return 0
     except (OSError, ValueError) as exc:
         parser.exit(2, f"error: {exc}\n")
