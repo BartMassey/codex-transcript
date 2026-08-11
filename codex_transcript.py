@@ -160,6 +160,46 @@ def fence(text: str, language: str = "text") -> str:
     return f"{marks}{language}\n{text.rstrip()}\n{marks}"
 
 
+def truncate(text: str, verbose: bool, max_lines: int = 12, max_chars: int = 2_000) -> str:
+    """Keep a useful head and tail, like Codex's compact terminal output."""
+    if verbose:
+        return text
+    lines = text.splitlines()
+    if len(lines) <= max_lines and len(text) <= max_chars:
+        return text
+    if len(lines) <= max_lines:
+        marker = f"… {len(text) - max_chars} characters omitted; use --verbose …"
+        half = (max_chars - len(marker) - 2) // 2
+        return f"{text[:half]}\n{marker}\n{text[-half:]}"
+
+    head_count = max_lines * 3 // 4
+    tail_count = max_lines - head_count
+    head = lines[:head_count]
+    tail = lines[-tail_count:] if tail_count else []
+    omitted_lines = max(0, len(lines) - len(head) - len(tail))
+    omitted_chars = max(0, len(text) - sum(len(line) + 1 for line in head + tail))
+    marker = f"… {omitted_lines} lines, {omitted_chars} characters omitted; use --verbose …"
+    result = "\n".join(head + [marker] + tail)
+    if len(result) > max_chars:
+        half = (max_chars - len(marker) - 2) // 2
+        result = f"{result[:half]}\n{marker}\n{result[-half:]}"
+    return result
+
+
+def truncate_markdown(text: str, verbose: bool) -> str:
+    """Shorten fenced code listings while leaving ordinary prose readable."""
+    if verbose:
+        return text
+
+    pattern = re.compile(r"(?ms)^(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)\n(?P<body>.*?)\n(?P=fence)[ \t]*$")
+
+    def shorten(match: re.Match[str]) -> str:
+        body = truncate(match.group("body"), False)
+        return f"{match.group('fence')}{match.group('info')}\n{body}\n{match.group('fence')}"
+
+    return pattern.sub(shorten, text)
+
+
 def command_text(command: Any) -> str:
     if isinstance(command, list):
         if len(command) >= 3 and command[-2] in {"-c", "-lc"}:
@@ -181,7 +221,11 @@ def format_stamp(stamp: datetime | None, tz: ZoneInfo) -> str:
     return stamp.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
-def render_entry(entry: Entry, tz: ZoneInfo, include_tools: bool) -> str | None:
+def entry_heading(label: str, when: str) -> str:
+    return f"**{label}** *({when})*"
+
+
+def render_entry(entry: Entry, tz: ZoneInfo, include_tools: bool, verbose: bool) -> str | None:
     item = entry.item
     when = format_stamp(entry.timestamp, tz)
     if entry.kind in {"UserMessage", "AgentMessage"}:
@@ -193,7 +237,9 @@ def render_entry(entry: Entry, tz: ZoneInfo, include_tools: bool) -> str | None:
         else:
             phase = item.get("phase")
             heading = "• Codex" + (" (working)" if phase == "commentary" else "")
-        return f"### {heading}\n\n*{when}*\n\n{text.rstrip()}"
+        text = truncate_markdown(text.rstrip(), verbose)
+        text = truncate(text, verbose, max_lines=24, max_chars=4_000)
+        return f"{entry_heading(heading, when)}\n\n{text}"
     if not include_tools:
         return None
     if entry.kind == "CommandExecution":
@@ -205,29 +251,30 @@ def render_entry(entry: Entry, tz: ZoneInfo, include_tools: bool) -> str | None:
         output = item.get("formatted_output") or item.get("aggregated_output")
         if not output:
             output = "".join(str(item.get(k, "")) for k in ("stdout", "stderr"))
-        body = f"`{command.replace('`', 'ˋ')}`"
+        command = truncate(command, verbose, max_lines=6, max_chars=1_000)
+        body = fence(command, "bash") if "\n" in command else f"`{command.replace('`', 'ˋ')}`"
         if cwd:
             body += f"\n\nWorking directory: `{cwd}`"
         if output:
-            body += "\n\n" + fence(str(output), "console")
-        return f"### • Ran{suffix}\n\n*{when}*\n\n{body}"
+            body += "\n\n" + fence(truncate(str(output), verbose), "console")
+        return f"{entry_heading(f'• Ran{suffix}', when)}\n\n{body}"
     if entry.kind == "FileChange":
         changes = item.get("changes") or {}
         lines = []
         for path, change in changes.items():
             action = change.get("type", "changed") if isinstance(change, dict) else "changed"
             lines.append(f"- {action}: `{path}`")
-        body = "\n".join(lines) or str(item.get("stdout") or "Files changed")
+        body = truncate("\n".join(lines) or str(item.get("stdout") or "Files changed"), verbose)
         diffs = [v.get("unified_diff", "") for v in changes.values() if isinstance(v, dict)]
         patch = "\n".join(d for d in diffs if d)
         if patch:
-            body += f"\n\n<details><summary>Patch</summary>\n\n{fence(patch, 'diff')}\n\n</details>"
-        return f"### • Edited files\n\n*{when}*\n\n{body}"
+            body += f"\n\n<details><summary>Patch</summary>\n\n{fence(truncate(patch, verbose), 'diff')}\n\n</details>"
+        return f"{entry_heading('• Edited files', when)}\n\n{body}"
     if entry.kind == "Extension":
         kind = str(item.get("kind", "tool"))
         query = item.get("query") or (item.get("action") or {}).get("query")
         body = str(query or item.get("action") or kind)
-        return f"### • {kind}\n\n*{when}*\n\n{body}"
+        return f"{entry_heading(f'• {kind}', when)}\n\n{truncate(body, verbose)}"
     if entry.kind == "ToolCall":
         name = item.get("name") or item.get("type") or "tool"
         raw = item.get("arguments") or item.get("input") or item.get("action") or ""
@@ -236,11 +283,12 @@ def render_entry(entry: Entry, tz: ZoneInfo, include_tools: bool) -> str | None:
             raw = json.dumps(parsed, indent=2, ensure_ascii=False)
         except (json.JSONDecodeError, TypeError):
             pass
-        return f"### • Called {name}\n\n*{when}*\n\n{fence(str(raw), 'json')}"
+        return f"{entry_heading(f'• Called {name}', when)}\n\n{fence(truncate(str(raw), verbose), 'json')}"
     return None
 
 
-def render(records: list[dict[str, Any]], source: Path, tz: ZoneInfo, include_tools: bool) -> str:
+def render(records: list[dict[str, Any]], source: Path, tz: ZoneInfo,
+           include_tools: bool, verbose: bool = False) -> str:
     meta = next((r.get("payload", {}) for r in records if r.get("type") == "session_meta"), {})
     session_id = meta.get("session_id") or meta.get("id") or source.stem
     started = parse_time(meta.get("timestamp")) or (parse_time(records[0].get("timestamp")) if records else None)
@@ -255,9 +303,9 @@ def render(records: list[dict[str, Any]], source: Path, tz: ZoneInfo, include_to
     if meta.get("cli_version"):
         lines.append(f"- **Codex CLI:** `{meta['cli_version']}`")
     for entry in collect_entries(records):
-        block = render_entry(entry, tz, include_tools)
+        block = render_entry(entry, tz, include_tools, verbose)
         if block:
-            lines.extend(["", "---", "", block])
+            lines.extend(["", block])
     lines.append("")
     return "\n".join(lines)
 
@@ -321,6 +369,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timezone", type=timezone_arg, default=timezone_arg("local"), metavar="ZONE",
                         help="IANA time zone such as America/Los_Angeles, UTC, or local (default: local)")
     parser.add_argument("--no-tools", action="store_true", help="omit commands, patches, and tool activity")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="do not truncate long messages, command output, patches, or tool details")
     args = parser.parse_args(argv)
     try:
         sessions_dir = args.sessions_dir.expanduser()
@@ -332,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.session:
                 parser.error("session is required unless --list is used")
             source = resolve_session(args.session, sessions_dir)
-            output = render(read_records(source), source, args.timezone, not args.no_tools)
+            output = render(read_records(source), source, args.timezone, not args.no_tools, args.verbose)
         if args.output:
             args.output.write_text(output, encoding="utf-8")
         else:
